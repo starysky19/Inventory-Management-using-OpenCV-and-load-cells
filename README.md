@@ -1,0 +1,1 @@
+# Inventory-Management-using-OpenCV-and-load-cells
