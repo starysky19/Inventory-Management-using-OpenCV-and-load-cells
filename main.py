@@ -9,7 +9,7 @@ NEXUSTEKFUSION - UNIFIED WEIGHING + VISION INSPECTION
 - Baseline snapshot -> flags any new / interchanged item in the ROI
 - Automatic Inventory Quantity Calculation + Low-stock email alerts
 - FIXED USB camera integration (backend fallback + warm-up + no double-open)
-- CSV LEDGER: persistent stock across restarts + downloadable on demand
+- EXCEL LEDGER: persistent stock across restarts + downloadable on demand
 - ALL TABS SCROLLABLE (mouse wheel + scrollbar)
 - UNIT-WEIGHT CALIBRATION FROM SAMPLE + LIVE DELTA TRACKING
 - IMPROVED LOAD CELL: adaptive filtering, fast step response, quick settle
@@ -20,11 +20,12 @@ NEXUSTEKFUSION - UNIFIED WEIGHING + VISION INSPECTION
 - NEW: WRONG-ITEM (class) + WRONG-SIZE warnings per zone (red box, banner, beep, e-mail)
 - NEW: 4-zone inventory with per-zone confidence + vision-only quantity
        + report CSV export (no weights)
+- NEW: LIVE QTY LINKED TO CAMERA (Machine 1 = Cam1 Box1, etc.)
 
-Requires: ultralytics, opencv-python, pillow, pyserial
+Requires: ultralytics, opencv-python, pillow, pyserial, openpyxl
 Model file: 'best (4).pt' in the same folder.
 
-NOTE: This file imports from csv_ledger.py — keep both in the same folder.
+NOTE: This file imports from excel_ledger.py — keep both in the same folder.
 """
 
 import tkinter as tk
@@ -33,8 +34,8 @@ import threading, queue, time, re, json, os, sys, csv
 from collections import defaultdict, deque
 from datetime import datetime
 
-# ---------- CSV ledger module (separate file) ----------
-from csv_ledger import CsvLedger
+# ---------- Excel ledger module (separate file) ----------
+from csv_ledger import ExcelLedger
 
 # ---------- optional deps ----------
 try:
@@ -69,11 +70,10 @@ except Exception:
 APP_TITLE = "NEXUSTEKFUSION | Weighing + Vision Inspection"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "nexustekfusion_config.json")
-CSV_FILE = os.path.join(SCRIPT_DIR, "nexustekfusion_inventory.csv")
+EXCEL_FILE = os.path.join(SCRIPT_DIR, "nexustekfusion_inventory.xlsx")
 ZONE_REPORT_DIR = os.path.join(SCRIPT_DIR, "inventory_reports")
 os.makedirs(ZONE_REPORT_DIR, exist_ok=True)
 
-# >>> Model is hard-coded (no file picker) <<<
 DEFAULT_MODEL = os.path.join(SCRIPT_DIR, "best (4).pt")
 
 DEFAULT_THRESHOLD = 5.0
@@ -88,36 +88,34 @@ SETTLE_EPS_G   = 0.05
 # ---- vision tuning ----
 INFER_EVERY_N_FRAMES = 3
 CLASS_CONFLICT_IOU   = 0.60
-MAX_ZONES            = 4      # total (2 per camera)
+MAX_ZONES            = 4
 MAX_ZONES_PER_CAM    = 2
 NUM_CAMERAS          = 2
 
 # ---- wrong-item / wrong-size warning tuning ----
-MISMATCH_STREAK      = 3      # consecutive inference cycles before alarm fires
-DEFAULT_SIZE_TOL     = 25     # % tolerance on learned size
-DEFAULT_MISMATCH_CONF = 35    # % min confidence for a foreign item to count
-CONTAINED_FRAC       = 0.60   # foreign box this inside a primary box = part of it
-ALERT_COOLDOWN_S     = 60     # min seconds between mismatch e-mails (per zone)
+MISMATCH_STREAK      = 3
+DEFAULT_SIZE_TOL     = 25
+DEFAULT_MISMATCH_CONF = 35
+CONTAINED_FRAC       = 0.60
+ALERT_COOLDOWN_S     = 60
 
-# Per-class BGR colours (first 4 classes)
 CLASS_COLORS_BGR = [
-    (0, 165, 255),    # orange
-    (30, 220, 255),   # yellow
-    (255, 144, 30),   # blue
-    (255, 0, 128),    # purple
+    (0, 165, 255),
+    (30, 220, 255),
+    (255, 144, 30),
+    (255, 0, 128),
 ]
 
-# Zone rectangle colours (each zone a different colour, cycling)
 ZONE_COLORS_BGR = [
-    (0, 255, 0),      # green
-    (255, 180, 0),    # cyan-blue
-    (255, 0, 255),    # magenta
-    (0, 255, 255),    # yellow
+    (0, 255, 0),
+    (255, 180, 0),
+    (255, 0, 255),
+    (0, 255, 255),
 ]
 
 
 # =====================================================================
-# IMPROVED WEIGHT FILTER  (unchanged)
+# IMPROVED WEIGHT FILTER
 # =====================================================================
 class FastWeightFilter:
 
@@ -251,7 +249,6 @@ def _rectangles_overlap(a, b):
 
 
 def _contained_fraction(inner, outer):
-    """Fraction of `inner` box area that lies inside `outer` box."""
     ix1 = max(inner[0], outer[0]); iy1 = max(inner[1], outer[1])
     ix2 = min(inner[2], outer[2]); iy2 = min(inner[3], outer[3])
     inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
@@ -265,14 +262,6 @@ def _short_long(box):
 
 
 def _analyze_zone(zone, dets, mismatch_conf):
-    """
-    Returns (quantity, issues, primary_boxes) for one zone.
-      quantity : correct-class detections (>= zone confidence) whose centre is in the zone
-      issues   : list of {"box","kind","text"} for
-                   - kind "CLASS": a different class sitting in this box (nut in bolt box)
-                   - kind "SIZE" : right class but size differs from the learned reference
-                                   (short bolt among long bolts, small nut among big nuts)
-    """
     zx1, zy1, zx2, zy2 = zone["rect"]
     zname = zone["name"]
     zcid = zone["class_id"]
@@ -291,10 +280,8 @@ def _analyze_zone(zone, dets, mismatch_conf):
         if d["class_id"] == zcid or d["conf"] < mismatch_conf:
             continue
         cname = str(d["class_name"]).lower()
-        # a bolt's own head is not a foreign item inside a bolt box
         if "head" in cname and "bolt" in str(zone.get("class_name", "")).lower():
             continue
-        # a nut threaded ON a bolt / head drawn on a bolt = part of that item
         if any(_contained_fraction(d["box"], p["box"]) >= CONTAINED_FRAC for p in primary):
             continue
         issues.append({"box": d["box"], "kind": "CLASS",
@@ -312,12 +299,10 @@ def _analyze_zone(zone, dets, mismatch_conf):
 
 
 class CamChannel:
-    """All state that belongs to ONE camera (thread, canvas, ROI, zones...)."""
-
     def __init__(self, cid, title, default_index, zone_offset):
         self.cid = cid
         self.title = title
-        self.zone_offset = zone_offset          # box numbering: cam1 -> 1,2 ; cam2 -> 3,4
+        self.zone_offset = zone_offset
         self.index_var = tk.IntVar(value=default_index)
         self.running = False
         self.thread = None
@@ -331,7 +316,6 @@ class CamChannel:
         self.disp_off_y = 0
         self.drag_start = None
         self.preview_item = None
-        # inspection
         self.roi = None
         self.baseline_counts = None
         self.det_lock = threading.Lock()
@@ -339,10 +323,8 @@ class CamChannel:
         self.current_detections = []
         self._last_change_signature = None
         self._frame_counter = 0
-        # zones
         self.zones = []
         self.zones_lock = threading.Lock()
-        # tk vars / widgets
         self.roi_info_var = tk.StringVar(value="ROI: not set")
         self.banner_var = tk.StringVar(value="Draw a box on the camera to begin inspection")
         self.counts_var = tk.StringVar(value="")
@@ -364,7 +346,6 @@ class UnifiedApp:
         self.root.state("zoomed")
         self.root.minsize(1000, 600)
 
-        # -------- weighing / serial --------
         self.ser = None
         self.reader_active = False
         self.rx = queue.Queue()
@@ -380,7 +361,6 @@ class UnifiedApp:
 
         self.filters = [FastWeightFilter(target_hz=10.0) for _ in range(4)]
 
-        # -------- live delta tracking --------
         self.reference_weight = [0.0] * 4
         self.reference_qty    = [0] * 4
         self._last_settle     = [0.0] * 4
@@ -389,30 +369,28 @@ class UnifiedApp:
         self.auto_commit_var  = tk.BooleanVar(value=False)
         self.delta_banner_vars = [tk.StringVar(value="") for _ in range(4)]
 
-        # -------- vision (two independent camera channels) --------
         self.channels = [
             CamChannel(0, "CAMERA 1  (Boxes 1-2)", 1, 0),
             CamChannel(1, "CAMERA 2  (Boxes 3-4)", 2, MAX_ZONES_PER_CAM),
         ]
         self.model = None
-        self.model_lock = threading.Lock()      # one YOLO model shared by both camera threads
+        self.model_lock = threading.Lock()
         self.class_names = {}
         self.zone_mode_var = tk.StringVar(value="inspection")
         self.zone_total_qty_var = tk.StringVar(value="0 pcs")
 
-        # -------- email config --------
         self.email_cfg = {
             "enabled": False, "smtp_host": "smtp.gmail.com", "smtp_port": "587",
             "use_tls": True, "username": "", "password": "",
             "from_addr": "", "to_addrs": "",
         }
 
-        self.ledger = CsvLedger(
-            CSV_FILE, n_machines=4,
+        # Initialize Excel Ledger
+        self.ledger = ExcelLedger(
+            EXCEL_FILE, n_machines=4,
             log_fn=lambda msg: self._safe_log(msg),
         )
 
-        # -------- StringVars --------
         self.port = tk.StringVar()
         self.connection = tk.StringVar(value="DISCONNECTED")
         self.status = tk.StringVar(value="Ready")
@@ -445,7 +423,7 @@ class UnifiedApp:
         self.email_to_var = tk.StringVar(value="")
 
         self.load_config()
-        self._load_totals_from_csv()
+        self._load_totals_from_excel()
         self.build_ui()
         self.refresh_ports()
 
@@ -456,7 +434,6 @@ class UnifiedApp:
         self.root.after(CAM_POLL_MS, self.poll_camera_frame)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-    # =================================================================
     def _safe_log(self, msg):
         try:
             if getattr(self, "alert_log", None) is not None:
@@ -466,9 +443,6 @@ class UnifiedApp:
         except Exception:
             print(msg)
 
-    # =================================================================
-    # SCROLLABLE TAB HELPER
-    # =================================================================
     def make_scrollable(self, parent):
         outer = ttk.Frame(parent)
         outer.pack(fill="both", expand=True)
@@ -512,9 +486,6 @@ class UnifiedApp:
         canvas.bind("<Leave>", _unbind_wheel)
         return inner
 
-    # =================================================================
-    # CONFIG
-    # =================================================================
     def load_config(self):
         if not os.path.exists(CONFIG_FILE):
             return
@@ -603,18 +574,15 @@ class UnifiedApp:
             messagebox.showerror("Save error", str(e))
             return False
 
-    # =================================================================
-    # CSV ledger wrappers
-    # =================================================================
-    def _load_totals_from_csv(self):
+    def _load_totals_from_excel(self):
         totals_qty, totals_wt = self.ledger.load_totals()
         for i in range(4):
             self.total_quantities[i] = totals_qty[i]
             self.total_weights[i]    = totals_wt[i]
-        print("Stock totals restored from CSV ledger.")
+        print("Stock totals restored from Excel ledger.")
 
-    def _append_csv(self, i, action, qty_change, weight_change):
-        self.ledger.append(
+    def _append_excel(self, i, action, qty_change, weight_change):
+        self.ledger.append_transaction(
             machine_index=i,
             item=self.item_vars[i].get(),
             unit=self.unit_vars[i].get(),
@@ -626,29 +594,26 @@ class UnifiedApp:
             total_weight_after=self.total_weights[i],
         )
 
-    def download_csv(self):
-        if not os.path.exists(CSV_FILE):
-            messagebox.showinfo("Download CSV",
-                                "No CSV file exists yet — add some stock first.")
+    def download_excel(self):
+        if not os.path.exists(EXCEL_FILE):
+            messagebox.showinfo("Download Excel",
+                                "No Excel file exists yet — add some stock first.")
             return
         dest = filedialog.asksaveasfilename(
-            title="Save inventory CSV",
-            defaultextension=".csv",
+            title="Save inventory Excel",
+            defaultextension=".xlsx",
             initialfile=self.ledger.suggested_download_name(),
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
             initialdir=os.path.expanduser("~"),
         )
         if not dest:
             return
         if self.ledger.copy_to(dest):
-            self.log_alert(f"CSV downloaded to {dest}")
-            messagebox.showinfo("Download CSV", f"Saved to:\n{dest}")
+            self.log_alert(f"Excel downloaded to {dest}")
+            messagebox.showinfo("Download Excel", f"Saved to:\n{dest}")
         else:
-            messagebox.showerror("Download CSV", "Copy failed — see log.")
+            messagebox.showerror("Download Excel", "Copy failed — see log.")
 
-    # =================================================================
-    # UI
-    # =================================================================
     def build_ui(self):
         main = ttk.Frame(self.root, padding=8)
         main.pack(fill="both", expand=True)
@@ -941,9 +906,9 @@ class UnifiedApp:
         btns.pack(fill="x", pady=5)
         ttk.Button(btns, text="SAVE INVENTORY", command=self.save_inventory).pack(side="left", padx=3)
         ttk.Button(btns, text="REFRESH", command=self.refresh_inventory).pack(side="left", padx=3)
-        ttk.Button(btns, text="⬇ DOWNLOAD CSV",
-                   command=self.download_csv).pack(side="left", padx=3)
-        ttk.Label(btns, text=f"(ledger: {os.path.basename(CSV_FILE)})",
+        ttk.Button(btns, text="⬇ DOWNLOAD EXCEL",
+                   command=self.download_excel).pack(side="left", padx=3)
+        ttk.Label(btns, text=f"(ledger: {os.path.basename(EXCEL_FILE)})",
                   foreground="#555").pack(side="left", padx=8)
 
         self.refresh_inventory()
@@ -988,9 +953,6 @@ class UnifiedApp:
         self.alert_log = tk.Text(tab, height=10, font=("Consolas", 9))
         self.alert_log.pack(fill="both", expand=True)
 
-    # =================================================================
-    # SERIAL / WEIGHING (unchanged)
-    # =================================================================
     def refresh_ports(self):
         if not HAS_SERIAL:
             return
@@ -1130,9 +1092,6 @@ class UnifiedApp:
         self.save_config()
         self.status.set(f"Machine {n} threshold = {grams:g} g.")
 
-    # =================================================================
-    # VISION — MODEL LOADING
-    # =================================================================
     def load_model_async(self):
         model_path = DEFAULT_MODEL
         if not os.path.exists(model_path):
@@ -1249,7 +1208,7 @@ class UnifiedApp:
             return
 
         ch.running = True
-        ch._frame_counter = ch.cid            # stagger inference between the two cameras
+        ch._frame_counter = ch.cid
         ch.cam_button.configure(text="STOP")
         ch.thread = threading.Thread(target=self.camera_loop, args=(ch, cap), daemon=True)
         ch.thread.start()
@@ -1275,9 +1234,6 @@ class UnifiedApp:
         self.status.set(f"{ch.title} stopped.")
         self._sync_all_button()
 
-    # =================================================================
-    # MODE
-    # =================================================================
     def _on_mode_change(self):
         mode = self.zone_mode_var.get()
         for ch in self.channels:
@@ -1293,9 +1249,6 @@ class UnifiedApp:
         else:
             self.status.set("Zone mode — draw up to 2 boxes per camera; adjust per-box confidence.")
 
-    # =================================================================
-    # ZONE MANAGEMENT (per camera)
-    # =================================================================
     def _configure_zone(self, ch, rect):
         zone_number = ch.zone_offset + len(ch.zones) + 1
         if not self.class_names:
@@ -1464,8 +1417,6 @@ class UnifiedApp:
             pass
 
     def learn_zone_size(self, zone):
-        """Learn the correct item size from what is CURRENTLY in this box.
-        Fill the box with only the correct items first, then press LEARN SIZE."""
         boxes = list(zone.get("_last_primary", []))
         if not boxes:
             messagebox.showwarning(
@@ -1545,9 +1496,6 @@ class UnifiedApp:
         except Exception as e:
             messagebox.showerror("Zone Report", f"Save failed: {e}")
 
-    # =================================================================
-    # CAMERA LOOP (one thread per camera)
-    # =================================================================
     def _predict(self, source, conf):
         with self.model_lock:
             return self.model.predict(source=source, conf=conf,
@@ -1593,7 +1541,6 @@ class UnifiedApp:
             ch._frame_counter = (ch._frame_counter + 1) % INFER_EVERY_N_FRAMES
             do_infer = (ch._frame_counter == 0)
 
-            # ---------- INSPECTION MODE ----------
             if mode == "inspection":
                 if do_infer and roi is not None and self.model is not None:
                     rx1, ry1, rx2, ry2 = roi
@@ -1661,7 +1608,6 @@ class UnifiedApp:
                     cv2.putText(annotated, label, (x1 + 2, y1 - 4),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
 
-            # ---------- ZONES MODE ----------
             else:
                 annotated = frame.copy()
 
@@ -1755,9 +1701,6 @@ class UnifiedApp:
 
         cap.release()
 
-    # =================================================================
-    # CANVAS MOUSE HANDLERS (per camera)
-    # =================================================================
     def on_canvas_press(self, event, ch):
         if not ch.running:
             return
@@ -1826,9 +1769,6 @@ class UnifiedApp:
             if self._configure_zone(ch, new_rect):
                 self.status.set(f"{ch.title}: zone added ({len(ch.zones)}/{MAX_ZONES_PER_CAM}).")
 
-    # =================================================================
-    # ROI / baseline (per camera)
-    # =================================================================
     def clear_roi(self, ch):
         ch.roi = None
         ch.baseline_counts = None
@@ -1861,9 +1801,18 @@ class UnifiedApp:
         ch.banner.configure(bg="#607d8b")
         self.status.set(f"{ch.title}: baseline cleared.")
 
-    # =================================================================
-    # POLL CAMERA FRAMES (both cameras, every tick)
-    # =================================================================
+    def get_camera_qty_for_machine(self, machine_index):
+        """Map Machine 1->Cam1 Box1, Machine 2->Cam1 Box2,
+           Machine 3->Cam2 Box1, Machine 4->Cam2 Box2"""
+        cam_idx = machine_index // 2  # 0 for machines 1,2; 1 for machines 3,4
+        zone_idx = machine_index % 2  # 0 for machine 1, 1 for machine 2
+
+        ch = self.channels[cam_idx]
+        with ch.zones_lock:
+            if zone_idx < len(ch.zones):
+                return ch.zones[zone_idx]["quantity"]
+        return None
+
     def poll_camera_frame(self):
         for ch in self.channels:
             if not ch.running:
@@ -1883,6 +1832,11 @@ class UnifiedApp:
             annotated, detections, counts, changed = latest
             self.update_canvas_image(ch, annotated)
             self.update_detection_panel(ch, detections, counts, changed)
+
+        # Update inventory table rows to show live camera counts
+        for i in range(4):
+            self.update_inventory_row(i)
+
         self._refresh_zone_labels()
         self.root.after(CAM_POLL_MS, self.poll_camera_frame)
 
@@ -2011,9 +1965,6 @@ class UnifiedApp:
         lines.append(f"  Total: {total_now} / {total_base if base is not None else '-'}")
         ch.counts_var.set("\n".join(lines))
 
-    # =================================================================
-    # INVENTORY (weighing) — unchanged
-    # =================================================================
     def save_inventory(self):
         if self.save_config():
             self.status.set("Inventory settings saved.")
@@ -2036,16 +1987,26 @@ class UnifiedApp:
     def _row_values(self, i):
         name = self.item_vars[i].get()
         unit = self.unit_vars[i].get()
+
+        # 1. Get camera quantity if zone is configured
+        cam_qty = self.get_camera_qty_for_machine(i)
+
+        # 2. Get scale quantity as fallback
         try:
             uw = float(self.unit_weight_vars[i].get())
             if uw <= 0:
                 raise ValueError
-            live_qty = int(round(self.weights[i] / uw))
+            scale_qty = int(round(self.weights[i] / uw))
         except ValueError:
             uw = 0
-            live_qty = 0
+            scale_qty = 0
+
         if self.weights[i] <= 0:
-            live_qty = 0
+            scale_qty = 0
+
+        # 3. Prioritize Camera Quantity over Scale Quantity
+        live_qty = cam_qty if cam_qty is not None else scale_qty
+
         self.quantity_vars[i].set(str(max(0, live_qty)))
         return (f"Machine {i+1}", name, unit,
                 f"{uw:.6f}" if uw else "Not set",
@@ -2180,7 +2141,7 @@ class UnifiedApp:
         self.total_weights[i] += delta_pcs * unit_wt
         self.total_weights[i] = max(0.0, self.total_weights[i])
         action = "AUTO_ADD" if delta_pcs > 0 else "AUTO_USE"
-        self._append_csv(i, action, delta_pcs, delta_pcs * unit_wt)
+        self._append_excel(i, action, delta_pcs, delta_pcs * unit_wt)
         self.reference_weight[i] = live_wt
         self.reference_qty[i]    = self.total_quantities[i]
         self._pending_delta[i]   = None
@@ -2214,82 +2175,135 @@ class UnifiedApp:
 
     def add_to_stock(self, n):
         i = n - 1
-        if not self.stable[i]:
-            messagebox.showwarning("Not stable yet",
-                                   f"Machine {n}: still stabilizing ({self.progress[i]}%).")
-            return
-        live_weight = self.weights[i]
-        if live_weight <= 0:
-            messagebox.showinfo("Nothing to add", f"Machine {n} is empty.")
-            return
         current_item = self.item_vars[i].get()
+
+        cam_qty = self.get_camera_qty_for_machine(i)
+
+        if cam_qty is not None:
+            live_qty = cam_qty
+            try:
+                uw = float(self.unit_weight_vars[i].get())
+            except:
+                uw = 0.0
+            live_weight = cam_qty * uw
+            status_msg = f"Camera detected {live_qty} items."
+        else:
+            if not self.stable[i]:
+                messagebox.showwarning("Not stable yet",
+                                       f"Machine {n}: still stabilizing ({self.progress[i]}%).")
+                return
+            live_weight = self.weights[i]
+            if live_weight <= 0:
+                messagebox.showinfo("Nothing on platform",
+                                    f"Machine {n} is empty — nothing to record.")
+                return
+            try:
+                uw = float(self.unit_weight_vars[i].get())
+                if uw <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Unit Weight Missing",
+                    f"Machine {n} does not have a valid Unit Weight set.\n\n"
+                    "Click 'CALIBRATE UNIT WT' first, or type the weight of ONE "
+                    "item in the 'Unit Wt g' box and click 'SAVE INVENTORY'.")
+                return
+            live_qty = int(round(live_weight / uw))
+            status_msg = f"Scale calculated {live_qty} items based on weight."
+
+        if live_qty <= 0:
+            messagebox.showerror("Quantity Error", "Quantity is 0. Cannot add to stock.")
+            return
+
+        old_qty = self.total_quantities[i]
+        old_wt = self.total_weights[i]
+
         try:
-            unit_wt = float(self.unit_weight_vars[i].get())
-            if unit_wt <= 0: raise ValueError
-        except ValueError:
-            messagebox.showerror("Unit Weight Missing",
-                                 f"Machine {n} does not have a valid Unit Weight set.\n\n"
-                                 "Click 'CALIBRATE UNIT WT' first, or type the weight of ONE "
-                                 "item in the 'Unit Wt g' box and click 'SAVE INVENTORY'.")
+            uw = float(self.unit_weight_vars[i].get())
+        except:
+            uw = 0.0
+
+        delta_qty = live_qty - old_qty
+        delta_wt = delta_qty * uw
+
+        if delta_qty == 0:
+            messagebox.showinfo(
+                "No change",
+                f"Machine {n}: live reading ({live_qty} pcs) already matches "
+                f"stored stock ({old_qty} pcs). Nothing to update.")
             return
-        auto_qty = int(round(live_weight / unit_wt))
-        if auto_qty <= 0:
-            messagebox.showerror("Quantity Error",
-                                 f"The weight ({live_weight}g) is too low compared to the "
-                                 f"Unit Weight ({unit_wt}g).")
+
+        if not messagebox.askyesno(
+                "Confirm Stock Update",
+                f"Machine {n}: {current_item}\n\n"
+                f"{status_msg}\n"
+                f"----------------------------\n"
+                f"Live Quantity: {live_qty} items\n"
+                f"Current Stock: {old_qty} items\n"
+                f"----------------------------\n"
+                f"New Stock:     {live_qty} items  ({delta_qty:+d} pcs)\n\n"
+                "Set stock to this new absolute value?"):
             return
-        if not messagebox.askyesno("Confirm Stock Addition",
-                                   f"Machine {n}: {current_item}\n\n"
-                                   f"Live Weight: {live_weight:.2f} g\n"
-                                   f"Unit Weight: {unit_wt} g\n"
-                                   f"----------------------------\n"
-                                   f"Detected Quantity: {auto_qty} items\n\n"
-                                   "Do you want to add these to your total stock?"):
-            return
-        self.total_weights[i] += live_weight
-        self.total_quantities[i] += auto_qty
-        self.reference_weight[i] = live_weight
-        self.reference_qty[i]    = self.total_quantities[i]
-        self._pending_delta[i]   = None
-        self.delta_banner_vars[i].set("")
-        self._last_settle[i]     = time.time()
-        self._append_csv(i, "ADD", auto_qty, live_weight)
+
+        self.total_quantities[i] = max(0, live_qty)
+        self.total_weights[i] = max(0.0, old_wt + delta_wt)
+
+        action = "ADD" if delta_qty > 0 else "REMOVE"
+        self._append_excel(i, action, delta_qty, delta_wt)
         self.save_config()
         self.update_inventory_row(i)
         self.update_grand_totals()
         self.check_alerts()
-        self.status.set(f"Machine {n}: Added {auto_qty} pcs (+{live_weight:.2f} g) → total "
-                        f"{self.total_quantities[i]} pcs.")
+        self.status.set(
+            f"Machine {n}: stock set to {self.total_quantities[i]} pcs "
+            f"({delta_qty:+d} pcs).")
+        self.log_alert(
+            f"Machine {n}: stock UPDATED to {self.total_quantities[i]} pcs "
+            f"({delta_qty:+d} pcs) from {'Camera' if cam_qty is not None else 'Scale'}.")
 
     def use_item(self, n):
         i = n - 1
         if self.total_quantities[i] <= 0:
-            messagebox.showinfo("No stock", f"Machine {n} has no stock."); return
-        qty = simpledialog.askinteger(f"Use Item — Machine {n}",
-                                      f"Current stock: {self.total_quantities[i]} pcs\nQuantity used:",
-                                      minvalue=1, maxvalue=self.total_quantities[i],
-                                      initialvalue=1, parent=self.root)
-        if qty is None:
+            messagebox.showinfo("No stock", f"Machine {n} has no stock.")
+            return
+        old_qty = self.total_quantities[i]
+        new_qty = simpledialog.askinteger(
+            f"Set Stock — Machine {n}",
+            f"Current stock: {old_qty} pcs\n\n"
+            f"Enter the NEW remaining quantity (absolute):",
+            minvalue=0, maxvalue=old_qty,
+            initialvalue=max(0, old_qty - 1),
+            parent=self.root)
+        if new_qty is None:
+            return
+        if new_qty == old_qty:
             return
         try:
             uw = float(self.unit_weight_vars[i].get())
         except (ValueError, TypeError):
             uw = 0.0
-        self.total_quantities[i] -= qty
-        self.total_weights[i] = max(0.0, self.total_weights[i] - qty * uw)
-        self._append_csv(i, "USE", -qty, -(qty * uw))
+        delta_qty = new_qty - old_qty  # negative for removals
+        delta_wt = delta_qty * uw
+        self.total_quantities[i] = max(0, new_qty)
+        self.total_weights[i] = max(0.0, self.total_weights[i] + delta_wt)
+        self._append_excel(i, "USE", delta_qty, delta_wt)
         self.save_config()
         self.update_inventory_row(i)
         self.update_grand_totals()
         self.check_alerts()
-        self.status.set(f"Machine {n}: used {qty} pcs → remaining {self.total_quantities[i]} pcs.")
+        self.status.set(
+            f"Machine {n}: stock set to {self.total_quantities[i]} pcs "
+            f"({delta_qty:+d} pcs).")
+        self.log_alert(
+            f"Machine {n}: stock set to {self.total_quantities[i]} pcs "
+            f"({delta_qty:+d} pcs, {delta_wt:+.2f} g).")
 
     def reset_stock(self, n):
         i = n - 1
         if messagebox.askyesno("Reset Stock",
                                f"Reset accumulated total for Machine {n}?\n"
                                f"Current: {self.total_weights[i]:.2f} g / {self.total_quantities[i]} pcs"):
-            self._append_csv(i, "RESET",
+            self._append_excel(i, "RESET",
                              -self.total_quantities[i],
                              -self.total_weights[i])
             self.total_weights[i] = 0.0
@@ -2309,7 +2323,7 @@ class UnifiedApp:
         if messagebox.askyesno("Reset All Stock", "Reset accumulated totals for ALL machines?"):
             for i in range(4):
                 if self.total_quantities[i] or self.total_weights[i]:
-                    self._append_csv(i, "RESET_ALL",
+                    self._append_excel(i, "RESET_ALL",
                                      -self.total_quantities[i],
                                      -self.total_weights[i])
                 self.total_weights[i] = 0.0
@@ -2323,12 +2337,30 @@ class UnifiedApp:
             self.save_config()
             self.refresh_inventory()
 
-    # =================================================================
-    # EMAIL
-    # =================================================================
     def save_email_settings(self):
+        old_cfg = dict(self.email_cfg)
+        new_cfg = {
+            "enabled": self.email_enabled_var.get(),
+            "smtp_host": self.email_host_var.get(),
+            "smtp_port": self.email_port_var.get(),
+            "use_tls": self.email_tls_var.get(),
+            "username": self.email_user_var.get(),
+            "password": self.email_pass_var.get(),
+            "from_addr": self.email_from_var.get(),
+            "to_addrs": self.email_to_var.get(),
+        }
+
+        for key in new_cfg:
+            old_val = str(old_cfg.get(key, ""))
+            new_val = str(new_cfg[key])
+            if key == "password":
+                if old_val != new_val:
+                    self.ledger.log_smtp_change("Password", "***", "*** (Changed)")
+            elif old_val != new_val:
+                self.ledger.log_smtp_change(key, old_val, new_val)
+
         self.save_config()
-        self.log_alert("Email settings saved.")
+        self.log_alert("Email settings saved and logged to Excel.")
         self.status.set("Email settings saved.")
 
     def test_email(self):
@@ -2386,9 +2418,6 @@ class UnifiedApp:
         except Exception as e:
             self.log_alert(f"Email failed: {e}")
 
-    # =================================================================
-    # RX PARSER
-    # =================================================================
     def process_rx(self):
         try:
             while True:
@@ -2417,76 +2446,31 @@ class UnifiedApp:
                             elif filtered != 0:
                                 self.state_vars[i].set("LOADED ✓")
                             else:
-                                self.state_vars[i].set("ZERO / EMPTY ✓")
-                            total_s = f"{sum(self.weights) / 1000:.3f} kg"
-                            if total_s != self._last_total_s:
-                                self._last_total_s = total_s
-                                self.total_var.set(total_s)
+                                self.state_vars[i].set("ZERO / EMPTY")
                             self.update_inventory_row(i)
+                            self.total_var.set(
+                                f"{sum(self.weights) / 1000:.3f} kg")
                             self._check_live_delta(i)
-                elif line.startswith("EVENT,ESP32_READY"):
-                    self.status.set("ESP32 ready. Saved calibration loaded.")
-                elif line.startswith("EVENT,SPAN_WAITING"):
-                    ch = line.split(",")[-1]
-                    self.status.set(f"Machine {ch}: taking 20-second calibration average…")
-                elif line.startswith("EVENT,SPAN_PROGRESS"):
-                    parts = line.split(",")
-                    if len(parts) >= 4:
-                        self.status.set(f"Machine {parts[1]} calibration: averaging {parts[2]}% "
-                                        f"({parts[3]}s elapsed)…")
-                elif line.startswith("EVENT,SPAN_ZERO_READY"):
-                    if self.pending_calibration:
-                        n, kg = self.pending_calibration
-                        if messagebox.askokcancel(
-                            "Place Reference Weight",
-                            f"Machine {n} baseline captured.\n\n"
-                            f"Place exactly {kg:g} kg on the platform, then click OK.\n"
-                            f"One 20-second average will be taken and saved."):
-                            self.send(f"SPAN_SET,{n},{kg * 1000:.3f}")
-                        self.pending_calibration = None
-                elif line.startswith("EVENT,SPAN_SAVED"):
-                    messagebox.showinfo("Calibration Saved",
-                                        "Span calibration saved and applied.")
-                    self.status.set("Calibration saved in ESP32 memory.")
-                elif line.startswith("EVENT,TARE_SAVED"):
-                    self.status.set("Tare offset saved.")
-                elif line.startswith("EVENT,TARE_DONE"):
-                    ch = line.split(",")[-1]
-                    self.status.set(f"Machine {ch} tare complete.")
-                elif line.startswith("EVENT,THRESHOLD_SAVED"):
-                    parts = line.split(",")
-                    if len(parts) >= 4:
-                        self.status.set(f"Machine {parts[2]} threshold = {parts[3]} g (saved).")
-                elif line.startswith("SELFTEST,"):
-                    self.log_alert(f"ESP32 {line}")
-                elif line.startswith("HEALTH,"):
-                    pass
-                elif line.startswith("DIAG,"):
-                    self.write_log(line)
-                elif line.startswith("ERROR,"):
-                    self.status.set(line)
-                    self.log_alert(f"ESP32 {line}")
         except queue.Empty:
             pass
+        except Exception as e:
+            print("RX error", e)
+
         self.root.after(RX_POLL_MS, self.process_rx)
 
-    # =================================================================
     def close(self):
+        self.reader_active = False
         for ch in self.channels:
-            if ch.running:
-                self.stop_camera(ch)
-        self.disconnect()
+            ch.running = False
+        try:
+            if self.ser:
+                self.ser.close()
+        except Exception:
+            pass
         self.root.destroy()
 
 
-# =====================================================================
 if __name__ == "__main__":
-    if not (HAS_CV and HAS_PIL):
-        print("[WARN] opencv-python / pillow missing — vision will be disabled.")
-    if not HAS_YOLO:
-        print("[WARN] ultralytics missing — YOLO detection will be disabled.")
-    if not HAS_SERIAL:
-        print("[WARN] pyserial missing — weighing side disabled.")
     root = tk.Tk()
-    UnifiedApp(root)
+    app = UnifiedApp(root)
     root.mainloop()
